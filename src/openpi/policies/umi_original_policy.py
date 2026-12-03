@@ -538,6 +538,14 @@ class UmiOriginalDualArmRelativeStateInputs(transforms.DataTransformFn):
                 axis=-1,
             )
 
+        # Scheduled-prefix RTC supplies relative targets in this observation's frame.
+        # Preserve them through normalization/padding instead of the dummy future hold.
+        if "actions" in data:
+            actions = np.asarray(data["actions"], dtype=np.float32)
+            if actions.shape != (action_len, 20) or not np.isfinite(actions).all():
+                raise ValueError("RTC actions must be finite (action_horizon, 20)")
+            inputs["actions"] = actions
+
         if "prompt" in data:
             inputs["prompt"] = data["prompt"]
 

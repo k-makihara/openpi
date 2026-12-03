@@ -68,6 +68,8 @@ class Args:
     port: int = 8000
     # Record the policy's behavior for debugging.
     record: bool = False
+    # Scheduled-prefix RTC for dual-arm relative-state UMI checkpoints (JAX only).
+    use_rtc: bool = False
 
     # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
     policy: Checkpoint | Default = dataclasses.field(default_factory=Default)
@@ -281,7 +283,8 @@ class UmiOriginalDualArmIOPolicy(_policy.BasePolicy):
     Outputs include raw relative actions and integrated absolute targets for both arms.
     """
 
-    def __init__(self, policy: _policy.BasePolicy, *, serve_spec: UmiServeSpec):
+    def __init__(self, policy: _policy.BasePolicy, *, serve_spec: UmiServeSpec, rtc_enabled: bool = False):
+        self._rtc_enabled = rtc_enabled
         self._policy = policy
         self._metadata = {
             **getattr(policy, "metadata", {}),
@@ -291,6 +294,8 @@ class UmiOriginalDualArmIOPolicy(_policy.BasePolicy):
             "downsample_step": serve_spec.downsample_step,
             "umi_input_mode": "dual_arm",
         }
+        if rtc_enabled:
+            self._metadata["umi_rtc_protocol"] = "scheduled_prefix_v1"
         self._serve_spec = serve_spec
 
     def _fit_sequence_length(self, seq: np.ndarray, expected: int, *, name: str) -> np.ndarray:
@@ -339,6 +344,24 @@ class UmiOriginalDualArmIOPolicy(_policy.BasePolicy):
         }
         if "prompt" in obs:
             raw_obs["prompt"] = obs["prompt"]
+
+        if self._rtc_enabled:
+            from openpi.policies.umi_rtc import scheduled_prefix_actions
+            # Explicit request-local state prevents warmup/episode/client leakage.
+            self._policy.reset()
+            if "umi_rtc" not in obs:
+                raise ValueError("RTC requires the scheduled-prefix UMI client (policy.rtc_enabled: true)")
+            request = obs["umi_rtc"]
+            prefix_actions = scheduled_prefix_actions(
+                request, obs, history_steps=self._serve_spec.history_steps,
+                action_horizon=self._serve_spec.action_horizon_steps,
+            )
+            if prefix_actions is not None:
+                raw_obs["rtc/previous_actions"] = prefix_actions
+                raw_obs["rtc/inference_delay"] = int(request["delay_steps"])
+                raw_obs["rtc/prefix_attention_horizon"] = int(request["prefix_steps"])
+        elif "umi_rtc" in obs:
+            raise ValueError("Client requested RTC, but server --use-rtc is disabled")
 
         raw = self._policy.infer(raw_obs)
         actions = np.asarray(raw["actions"], dtype=np.float32)
@@ -554,13 +577,24 @@ def main(args: Args) -> None:
     if args.umi_original_right_io or args.umi_original_dual_arm_io:
         serve_spec = _resolve_umi_serve_spec(args)
 
+    if args.use_rtc:
+        if not args.umi_original_dual_arm_io or serve_spec.action_mode != UmiActionMode.RELATIVE:
+            raise ValueError("--use-rtc requires --umi-original-dual-arm-io with relative actions")
+        train_config = _resolve_checkpoint_config(args.policy) if isinstance(args.policy, Checkpoint) else None
+        if train_config is None or not isinstance(train_config.data, _config.LeRobotUmiOriginalDualArmRelativeStateDataConfig):
+            raise ValueError("--use-rtc requires a dual-arm relative-state UMI checkpoint")
+
     policy = create_policy(args)
+    if args.use_rtc:
+        from rtc.policy import RtcPolicy, RtcConfig
+        policy = RtcPolicy(policy, RtcConfig(execute_horizon=0, inference_delay=0))
+        logging.info("Enabled UMI scheduled-prefix RTC")
     if args.umi_original_right_io:
         assert serve_spec is not None
         policy = UmiOriginalRightIOPolicy(policy, serve_spec=serve_spec)
     if args.umi_original_dual_arm_io:
         assert serve_spec is not None
-        policy = UmiOriginalDualArmIOPolicy(policy, serve_spec=serve_spec)
+        policy = UmiOriginalDualArmIOPolicy(policy, serve_spec=serve_spec, rtc_enabled=args.use_rtc)
     policy_metadata = policy.metadata
 
     # Record the policy's behavior.
